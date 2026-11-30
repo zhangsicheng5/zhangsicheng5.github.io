@@ -12,7 +12,9 @@ title: VLLM KV Cache 管理
 - 灵活性：分配方式不受预先指定的 bs, seqlen 等参数限制，在实际负载情况高度不确定的线上推理服务场景中，始终能把所有可用显存榨干，避免显存浪费。
 - 通用性：同一个分配思路尽可能兼容不同模型结构，尽可能避免对不同 Attention 结构需要定制重写分配逻辑。
 
-[graph 0]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/0.png" />
+</div>
 
 KV Cache 分配本来是一个很简单的问题，不过随着模型 Attention 结构越来越复杂，对 KV Cache 管理机制也提出了越来越多的要求。本文由易到难，顺序分析 VLLM 现有的几种 KV Cache 管理模式及对应的思路，并在此基础上扩展一些与 KV Cache 基础结构强相关的特性的改造、适配方案。
 
@@ -28,17 +30,23 @@ KV Cache 分配本来是一个很简单的问题，不过随着模型 Attention 
 
 假设我们指定 `B` = 4, `S` = 4096, 模型 `N` = 8, `D` = 512, 使用 BF16 格式，则此时我们申请的 KV Cache 占用 B * S * N * D * 2 = 128 MiB 空间，最多能储存 B * S = 16384 个 token。
 
-[graph 0-1]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/0-1.png" />
+</div>
 
 BSND 格式的 KV Cache 已经能够满足基础的推理需求。但它有一个显而易见的问题：灵活性不足。我们预先指定了最大并发数及最大序列长度，但实际的在线推理场景中负载分布是高度不确定的。当实际的并发数、序列长度与预先指定值相差较大时，就很容易出现显存利用率低的问题。
 
 例如，当推理系统收到 1 条长度为 8192 的序列，虽然总的 KV Cache buffer 容量大于该序列长度，但因为每条请求只能使用自己固定的 `S` = 4096 个 token 空间，无法跨 slot 分配 KV Cache，所以导致该请求无法被调度。
 
-[graph 0-2]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/0-2.png" />
+</div>
 
 类似的，当推理系统收到 8 条长度为 1024 的序列。虽然总的 KV Cache buffer 容量大于所有这些序列长度之和，但由于一个 slot 只能用于一条请求的推理，我们最多也只能同时调度 4 条请求，另外 4 条请求需要排队等待，同时又有一半以上的 KV Cache 空间是闲置的。
 
-[graph 0-3]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/0-3.png" />
+</div>
 
 因此，一个成熟的推理引擎中通常不会使用 BSND KV Cache。为解决上述问题，就引出了以下的 PA (Page Attention) 格式 KV Cache。
 
@@ -50,15 +58,21 @@ UniformSpec 是后来增加了其他更多种类的异构 KV Cache 之后为做�
 
 PA KV Cache 的思路类似于操作系统中的内存分页：我们不再预先假定请求并发数、序列长度，而是把可用显存按固定大小均匀分块，每一块可以储存 `block_size` 个 token。对应的 KV Cache 结构会变成 `[num_blocks, block_size, N, D]`，即把原来的 B * S 换成了 num_blocks * block_size。在实际推理服务中，调度器直接根据序列的实际长度按需分配 block，一条请求分配的 KV Cache 在 block 内连续，block 间则可以不连续，因此每条请求还需要一个 `block_table` 来记录该请求的每个逻辑块实际储存在 KV Cache tensor 中的哪一个物理块上 (类似操作系统中的页表)。在这种情况下，不论序列并发数/长度如何分布，我们总能把 KV Cache 空间基本用满，浪费最多存在于每条请求的最后一个 block 内。
 
-[graph 1-1]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/1-1.png" />
+</div>
 
 这种基础的 PA KV Cache 分配方式 —— UniformSpec 也是比较简单的。首先，推理引擎会在初始化 KV Cache 前先进行一次 profile run, 用 GPU 所有可用显存大小减去模型权重、激活值所占的部分，剩余的就是 KV Cache 可用的显存大小 `available_kv_cache_memory`。
 
-[graph 1-2]
+<div align='center'>
+<img width="500" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/1-2.png" />
+</div>
 
 然后，总的 `available_kv_cache_memory` 空间会均匀分给模型的所有层，每层 KV Cache 可用空间 `available_kv_cache_memory_layer` = `available_kv_cache_memory` / `num_layers`。
 
-[graph 1-3]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/1-3.png" />
+</div>
 
 为计算每层可用显存可以分给多少个 block，推理引擎会先计算每个 block 所占空间大小: `page_size` = `block_size` * `head_num` * `head_dim`。这里注意区分这两个类似的概念：
 - `block_size`: 每个 block 存多少个 token
@@ -66,7 +80,9 @@ PA KV Cache 的思路类似于操作系统中的内存分页：我们不再预�
 
 当我们已经知道了每层 KV Cache 可用空间大小，以及每个 block 所需空间大小之后，就可以计算出可以分配的 block 数量 `num_blocks` = `available_kv_cache_memory_layer` / `page_size`，所有层可用的的 `available_kv_cache_memory_layer` 都会被均匀分为 `num_blocks` 块。
 
-[graph 1-4]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/1-4.png" />
+</div>
 
 目前 vllm 的实现中，模型每一层会申请一个独立的 KV Cache tensor，最终的 KV Cache 结构如下：
 
@@ -81,7 +97,9 @@ kv_caches = {
 
 最后需要说明的是，虽然模型一共有 `num_layers` 个独立的 KV Cache tensor，但因为每层的 KV Cache 空间大小相同，在服务同一条请求时每层 KV Cache 需要分配的空间大小也相同，所以它们可以共享同一份调度逻辑: UniformSpec KV Cache 只需要 1 个 `kv_cache_manager`，该 `kv_cache_manger` 不感知模型总共有多少层，它只负责根据**单层内**的 KV Cache block 余量以及当前请求所需 block 数量计算该请求的调度方案，这 1 份调度结果 (`new_block_ids`, `block_table` 等) 会被复制到模型每一层以相同的方式使用。
 
-[graph 1-5]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/1-5.png" />
+</div>
 
 UniformSpec - 这一基础的 PA 格式 KV Cache 已经很好地解决了 KV Cache 的灵活分配问题。对不同规格的 GQA/MLA 模型，只需要在初始化时调整 KV Cache 的 `head_num`, `head_dim` 两个参数至模型实际规格即可。不过混合 Attention 模型的出现对 KV Cache 的组织方式提出了新的要求。
 
@@ -103,15 +121,21 @@ UniformType KV Cache 就是针对这种场景的设计——模型的多个 KV C
 
 UniformType KV Cache 的分配思路简单来说就是：抛弃层的概念，直接根据不同 KV Cache 的 `page_size` 按比例分配显存空间。UniformType KV Cache 会首先会使用一个相同的 `block_size` 计算出所有层所有 KV Cache 的 `page_size`，计算公式还是跟之前一样的 `page_size` = `block_size` * `head_num` * `head_dim`。由于 `head_num`, `head_dim` 不同，不同 KV Cache 可能有不同的 `page_size`。然后所有这些 KV Cache 会被组合为一个大的 UniformType KV Cache，其 `page_size` 即为所有 KV Cache `page_size` 之和。这个 `UniformType KV Cache page_size` 的含义是：要存储 1 个 block 的 `block_size` 个 token，对于整个模型所有层所有的 KV Cache 来说，需要占用的显存空间大小。
 
-[graph 2-1]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/2-1.png" />
+</div>
 
 然后在计算可分配 block 数量时，把所有可用显存空间大小按上述 Uniform Type KV Cache 所占大小均匀切分：`num_blocks` = `available_kv_cache_memory` / `UniformType KV Cache page_size`。注意这里使用的是原始的未除以模型层数的全部 `available_kv_cache_memory`，因为层的概念已经被融入了 `UniformType KV Cache page_size` 中。
 
-[graph 2-2]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/2-2.png" />
+</div>
 
 在实际申请 KV Cache Tensor 时，不同的 KV Cache 仍然分别各自申请独立的 Tensor。所有 KV Cache Tensor 最终都拥有相同的 `num_blocks` 和 `block_size`，这保证了所有 KV Cache 能存储的总上下文长度是相同的，不会出现部分 KV Cache 耗尽已无法调度新请求而另一部分 KV Cache 仍有可用显存空间被浪费的问题。不同 KV Cache 由于存储每个 token 需要占用的空间大小可能不同，所以每个 KV Cache Tensor 占用的显存大小可能是不同的，不同 KV Cache 占用显存大小之比就是它们的 `page_size` 之比，或者说是 `head_num * head_dim` 之比。
 
-[graph 2-3]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/2-3.png" />
+</div>
 
 最终的 KV Cache 结构如下：
 
@@ -130,7 +154,9 @@ kv_caches = {
 
 最后在调度方面，跟 UniformSpec KV Cache 类似的，虽然模型一共有 `n` 层 `m` 个独立的 KV Cache tensor，但每个 KV Cache `num_blocks`, `block_size` 都相同，在分配时也是等比例分配，所以它们仍然可以共享同一份调度逻辑: UniformType KV Cache 也只需要 1 个 `kv_cache_manager`，其调度结果 (`new_block_ids`, `block_table` 等) 会被复制到模型每一层以相同的方式使用。
 
-[graph 2-4]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/2-4.png" />
+</div>
 
 UniformType KV Cache - 针对不同规格 KV Cache 做了改进之后，当前的分配方案看起来已经足够完善，不论模型每层有多少个 KV Cache，每个 KV Cache 的 `head_num`, `head_dim` 有多大区别，我们总能保证所有 KV Cache 都能被按需分配等比例的显存，可以容纳相同数量的 token，从而避免显存浪费。不过非线性增长 KV Cache 的出现又给我们带来的新的问题。
 
@@ -143,19 +169,27 @@ HMA(Hybrid Memory Architecture), 或者有时我们也直接叫做 Hybrid KV Cac
 
 这时，假设我们仍然按照之前的 UniformType KV Cache 方式进行分配，那么我们设置 `block_size` = 128，计算出所有 MLA KV Cache, SWA KV Cache page_size 之和 `UniformType KV Cache page_size` = 128 * 512 * 2 + 128 * 512 * 2 = 256 KiB，并将所有可用显存除以 256 KiB 得到 `num_blocks` = `available_kv_cache_memory`(假设为 25600 KiB) / 256 KiB = 100，最后我们会申请出 1 个 MLA KV Cache `[num_blocks(100), mla_head_num(1), mla_head_dim(512)]` 以及 1 个 SWA KV Cache `[num_blocks(100), swa_head_num(1), swa_head_dim(512)]`，每个 KV Cache 各自有 100 个 block 可用，总共可以支持存储 100 * 128 = 12800 个 token。
 
-[graph 3-1-1]
+<div align='center'>
+<img width="300" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-1-1.png" />
+</div>
 
 实际分配时，当请求序列长度 `seq_len` <= `window_size(256)`, 一切正常，我们按顺序为请求在 layer_0 MLA KV Cache 和 layer_1 SWA KV Cache 中都分配了 block1, block2 这 2 个块。
 
-[graph 3-1-2]
+<div align='center'>
+<img width="450" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-1-2.png" />
+</div>
 
 但是当请求序列长度 `seq_len` = 257 > `window_size(256)` 后，问题出现了：按照 UniformType KV Cache 的流程，我们仍然需要为请求在 layer_0 MLA KV Cache 和 layer_1 SWA KV Cache 中都分配 block3 这第 3 个块。此时对于 SWA KV Cache 来说，多分配的 block3 是浪费的：因为不论序列长度是多少 SWA KV Cache 一共只需要 `window_size` / `block_size` = 2 个块，多分配的块只会被浪费掉；但如果我们不分配这个 block3，那 MLA KV Cache 新增的 KV 又没有地方存储；我们也没有办法将 SWA KV Cache 空间挪给 MLA KV Cache 使用——因为这两个 KV Cache 底层存储是两个彼此独立的 torch.Tensor，没有办法实现动态扩缩容的功能。
 
-[graph 3-1-3]
+<div align='center'>
+<img width="450" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-1-3.png" />
+</div>
 
 最后，当 `seq_len` = 12800 达到上限时，MLA KV Cache 的所有空间已经全部耗尽，但 SWA KV Cache 却剩余了 100 - 2 = 98 个 block 空间完全没有被使用，造成了大约 49% 的显存空间浪费。实际上，这 25600 KiB 显存空间本应该可以支持最多 `seq_len` = 25344 的序列: 占用 198 * 128 个 MLA KV Cache + 2 * 128 个 SWA KV Cache。
 
-[graph 3-1-4]
+<div align='center'>
+<img width="450" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-1-4.png" />
+</div>
 
 我们发现：上述问题出现的根本原因在于 UniformType KV Cache 包含了一个假设，即所有 KV Cache 需占用空间都是随序列长度线性增长的，区别只是由于 `head_num`, `head_dim` 导致的增长幅度不同。但是当 SWA KV Cache 这种显存空间占用量并非随序列长度线性增长的 KV Cache 出现后，不同 KV Cache 需要的显存空间之比可能是随着序列长度、请求数量动态变化的，因此 UniformType KV Cache 这种给所有 KV Cache 按固定比例分配显存空间的方式一定会在某种情况下出现显存分配不均导致浪费的问题。
 
@@ -169,7 +203,9 @@ HMA 的设计思路其实很简单，笔者总结为两点：共享显存，按�
 
 还是回到 3.1 中的例子，模型总共 2 层，1 层 MLA + 1 层 SWA，`mla_page_size` = `swa_page_size` =  128 * 512 * 2 = 128 KiB, `available_kv_cache_memory` = 25600 KiB。HMA KV Cache 不会再对不同 KV Cache 的 `page_size` 求和，而是将所有可用显存 `available_kv_cache_memory` 直接按 `page_size` 均匀分割：`num_blocks` = `available_kv_cache_memory (25600 KiB)` / `page_size (128 KiB)` = 200。此时这 25600 KiB 显存 200 个 block 不再按某个固定的比例分配给 MLA/SWA KV Cache，而是由它们一起共享。虽然模型有两层两个 KV Cache，但我们只会申请一个物理 KV Cache tensor: `raw_kv_cache_tensor` = [num_blocks(200), 1, 512]，并被模型的 2 层一起绑定，即 `layer.0.mla_kv_cache` = `layer.1.swa_kv_cache` = `raw_kv_cache_tensor`。
 
-[graph 3-2-1]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-2-1.png" />
+</div>
 
 上述 HMA 的显存分配方式解决了共享显存的问题后，在调度时还需要解决按需分配的问题。此时显然共享了同一份显存池的 2 个 MLA KV Cache & SWA KV Cache 不能再共享同一份调度逻辑了，它们各自需要一个 `kv_cache_manager`，根据自己的需求按需、顺序调度。
 
@@ -179,11 +215,15 @@ MLA KV Cache 的 `mla_kv_cache_manager` 跟原来一样，为长度为 `seq_len`
 
 当再次出现 `seq_len` = 257 > `swa_window_size` 时，此时会为 MLA KV Cache 分配 3 个块，为 SWA KV Cache 分配 2 个块，总共分配 5 个块。
 
-[graph 3-2-2]
+<div align='center'>
+<img width="500" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-2-2.png" />
+</div>
 
 最后按照这种分配方式我们就可以支持最长 `seq_len` = 25344 的序列，为 MLA KV Cache 分配 198 个块，为 SWA KV Cache 分配 2 个块，总共分配 200 个块，耗尽全部可用的 25600 KiB 显存。
 
-[graph 3-2-3]
+<div align='center'>
+<img width="500" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-2-3.png" />
+</div>
 
 ## 3.3 HMA 实际分配流程
 
@@ -201,19 +241,27 @@ MLA KV Cache 的 `mla_kv_cache_manager` 跟原来一样，为长度为 `seq_len`
 
 在此处的例子中 `group_size` = 10，表示一共会申请 10 块独立的显存空间；`group_num` = 4，表示每块独立的显存空间会由 4 个不同 KV Cache 共享 (1 MLA + 3 SWA)。
 
-[graph 3-3-1]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-1.png" />
+</div>
 
 分组完成之后，HMA 会将所有可用显存均匀分为 `group_size` 块：`available_kv_cache_memory_group` = `available_kv_cache_memory` / `group_size`。此分配方式类似 UniformSpec KV Cache 中显存按层均匀分配的流程。
 
-[graph 3-3-2]
+<div align='center'>
+<img width="400" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-2.png" />
+</div>
 
 然后按照 3.2 节中的思路，每个 group 可用显存会进一步按照 `page_size` 均匀分为多个大小相同的 block: `num_blocks` = `available_kv_cache_memory_group` / `page_size`。这 `num_blocks` 个块会由不同 group 同一位置 (同一列) 的多个 KV Cache 共享。
 
-[graph 3-3-3]
+<div align='center'>
+<img width="500" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-3.png" />
+</div>
 
-最后在调度时，从横向看，**同一行**内的同一个 group 中的 `group_size` 个同类型 KV Cache 会使用同一个 `kv_cache_manager`, **共享同一份调度结果** (类似 UniformSpec，此处用相同颜色表示)，并**存储在彼此独立的显存池中**；从纵向看，同一列中不同 group 的 `group_num` 个可能不同类型的 KV Cache 各自有自己的 `kv_cache_manager`, 顺序**独立调度**，所以一共会有 `group_num` 个彼此独立的 `kv_cache_manager` (此处用不同颜色表示)，并**共享显存池**。这里横向/纵向两个方向上的共享与独立是 HMA 的最核心的思路，也是初看比较难理解的地方，想清楚这里的组织方式是看懂实际模型中更复杂的 HMA 排布方式的基础。
+最后在调度时，从横向看，**同一行**内的同一个 group 中的 `group_size` 个同类型 KV Cache 会使用同一个 `kv_cache_manager`, **共享同一份调度结果** (类似 UniformSpec，此处用相同颜色表示)，并**存储在彼此独立的显存池中**；从纵向看，**同一列**中不同 group 的 `group_num` 个可能不同类型的 KV Cache 各自有自己的 `kv_cache_manager`, 顺序**独立调度**，所以一共会有 `group_num` 个彼此独立的 `kv_cache_manager` (此处用不同颜色表示)，并**共享显存池**。这里横向/纵向两个方向上的共享与独立是 HMA 的最核心的思路，也是初看比较难理解的地方，想清楚这里的组织方式是看懂实际模型中更复杂的 HMA 排布方式的基础。
 
-[graph 3-3-4]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-4.png" />
+</div>
 
 **page_size 对齐**
 
@@ -225,11 +273,15 @@ MLA KV Cache 的 `mla_kv_cache_manager` 跟原来一样，为长度为 `seq_len`
 
 按照上述思路，在 reshape kv_cache_tensor 时，不同的 KV Cache 会按照不同的解读方式来解读同一块显存空间，根据自己的 `block_size` 将 raw_kv_cache_tensor reshape 为不同的形状。对于这同一块 `available_kv_cache_memory_group` = 25600 KiB 显存，在 group0 mla KV Cache 看来，它的形状是 [200, 128, 1, 512]，一共 200 个 block，每个 block 可存储 128 个 token，每个 token 占用 512 * bf16; 而在 group1/2/3 swa KV Cache 看来，它的形状是 [200, 256, 1, 256]，一共 200 个 block，每个 block 可存储 256 个 token，每个 token 占用 256 * bf16。
 
-[graph 3-3-5]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-5.png" />
+</div>
 
 相应的在调度时由于不同 KV Cache `block_size` 不同，因此会出现对相同序列不同 KV Cache 分配的 block 数量也不同的场景。例如此时对于 `seq_len` = 256 的序列，group0 mla_kv_cache_manager 需要分配 2 个块，但 group1/2/3 swa_kv_cache_manager 各自只需要分配 1 个块即可。
 
-[graph 3-3-6]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-6.png" />
+</div>
 
 第 2 种 `page_size` 对齐方式是 padding，常用于不同 KV Cache `head_dim` 相差较大不成倍数难以通过调整 `block_size` 来对齐的情况。实际场景中常见于 KV Cache 量化时存在一些 scale/offset cache (dim=1) 的情况，不过简单起见我们还是以前面的 mla + swa 来举例。这里我们还是让 mla KV Cache 保持不变，`mla_head_num` = 1, `mla_head_dim` = 512;  swa KV Cache 调整为 `swa_head_num` = 1, `swa_head_dim` = 500。这时两个 KV Cache dim 之比为 128 : 125，如果强行调整 `block_size` 的话最终可能会出现一些很奇怪的 `block_size`值，导致后续的 attn 算子性能不佳或者根本不支持。这时我们可以通过直接补 pad，通过少量的显存浪费来简化实现逻辑。即我们还是按照 `head_dim` = 512 来对 swa KV Cache 进行分配，不过这 512 中只有 500 用于实际的数据存储，另外 512 - 500 = 12 被浪费，每个 block 中共有 128 * 12 * 2 = 3072 Bytes 的空间用于 padding 被浪费掉。
 
@@ -249,7 +301,9 @@ swa_kv_cache_tensor = raw_kv_cache_tensor.view(torch.bfloat16)[:200 * 128 * 1 * 
 
 参考下图，这是因为如果把所有 block 的 padding 统一补在最后的话，会导致前面的 block 显存占用范围与其他 KV Cache 的显存占用范围发生冲突，例如 `kv_cache_manager` 为 mla KV Cache 分配了 block0，为 swa KV Cache 分配了 block1，但此时 mla KV Cache block0 显存占用范围为 `[0, 131072)`, swa KV Cache block1 显存占用范围为 `[128000, 256000)`, mla block0 最后面与 swa block1 最前面的 3072 Bytes 是重叠的，导致数据相互覆盖，俗称踩内存。只有把 padding 补在每个 block 内部，才能保证所有 KV Cache 的 block 占用显存范围都能对齐，只要 block_id 不同，占用的显存范围也一定不同。
 
-[graph 3-3-7]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/3-3-7.png" />
+</div>
 
 调整 `block_size` 和补 padding 这两种方式是可以叠加使用的，例如 `block_size` = 128, `mla_head_dim` = 512, `swa_head_dim` = 120，我们可以将 `swa_block_size` *= 4 扩展到 512，然后再补充 128 * 512 * 2 - 512 * 120 * 2 = 8192 Bytes 的 padding，最终将 `page_size` 对齐到 128 KiB。
 
@@ -337,15 +391,21 @@ DeepSeek-V4-Pro 共 61 层，其中 30 层为 C4, 31 层为 C128。每个 C4 层
 
 因此 vllm 最终选择了以 UniformType 的思路在 HMA 基础上进行扩展。跟从 UniformSpec KV Cache 扩展到 UniformType KV Cache 的思路类似：现在 HMA 的同一个 group 内不再要求必须是完全相同的 KV Cache (UniformSpec)，而可以是多个同类型但参数不同的 KV Cache (UniformType)。这里 vllm 会将 C4A Cache, C4I Cache, C128 Cache 这三个线性增长的 KV Cache 都放到 group1 中，它们占用的空间彼此独立互不影响。
 
-[graph 4-1]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/4-1.png" />
+</div>
 
 然后其他的 SWA, C4/C128 State 等则还是按照经典 HMA 的方式放到 group2-5 中，与 C4A Cache 共享存储空间。比较特殊的是 C4I Compressor State，它与 C4A Compressor State 位于同一个 group，目的是为了与同一列上的 C4I Cache 共享存储空间。
 
-[graph 4-2]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/4-2.png" />
+</div>
 
 最后在层这一维度上，与原始的 HMA 一样，这里会拆散原来层的概念，按 2 层 1 * C4 + 1 * C128 一组组织为一个 layer slot，模型 61 层对应 30 个完整的 slot + 最后一个只包含 1 * C128 的不完整的 slot。所有 layer slot 中相同 KV Cache 会被
 
-[graph 4-3]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/4-3.png" />
+</div>
 
 这时再来看这张 DeepSeek-V4-Pro KV Cache 排布图时，我们就能理解其对应的组织方式了：
 - 横向看，同一行同一个 group 内的不同 KV Cache 各自拥有独立的显存空间，并共享同一个 single_type_kv_cache_manager, 共用同一份调度结果中的 block_id
@@ -353,9 +413,13 @@ DeepSeek-V4-Pro 共 61 层，其中 30 层为 C4, 31 层为 C128。每个 C4 层
 
 最终 DeepSeek-V4-Pro 61 层 共 30 * 5 (C4 层) + 31 * 3 (C128 层) = 243 个逻辑 kv_cache_tensor，实际上一共需要分配 30 * 3 (30 个完整 layer slot) + 2 (最后一个不完整 slot)  = 92 个独立 raw_kv_cache_tensor。这 243 个逻辑 kv_cache_tensor 按上述方式分为 5 组，部分彼此共享、部分彼此独立地使用这 92 块独立的显存空间，并从对应的 5 个 single_type_kv_cache_manager 中获取到各自的 block 分配结果。通常情况下，一条请求中主要是由包含了线性增长的 C4A/C4I/C128 Cache 的 group1 占用绝大部分 block，其余包含 SWA, Compressor State 的 group2 - group5 只会按需占用固定数量的 block (1-2个，取决于 block_size)。
 
-[graph 4-4]
+<div align='center'>
+<img width="600" alt="Image" src="https://raw.githubusercontent.com/zhangsicheng5/zhangsicheng5.github.io/master/images/20260911_vllm_kv_cache/4-4.png" />
+</div>
 
 最后，这里 UniformType + HMA 部分共享部分独立的排布方式并非是唯一的，这里展示的只是多种可行的排布方式中由于 padding 导致显存浪费最少的一种。我们完全可以将 C4I Compressor State 从 group5 中抽出去单独再开一个 group6，或是把 2 个 SWA Cache 放到同一个 group 内分别与 C4A Cache, C4I Cache 共享，不过这样都会导致更多的 padding、更多的显存浪费。这里具体的推导就不再展开，若有兴趣可以自行分析。
+
+注：在 2026 年中 vLLM 的一系列 kv cache 重构后 (参考 [RFC #42082](https://github.com/vllm-project/vllm/issues/42082) 及相关 PR)，目前 vLLM 对于 DeepSeek-V4 似乎已经不再支持上述的经典 HMA 排布，更换为仅支持 block-outermost 的 packed kv cache。因此本节内容仅供参考，新的 packed kv cache 内容请听下节分解。
 
 # 5: Packed KV Cache - 为优化通信而设计的 Block 内连续组织方式
 
